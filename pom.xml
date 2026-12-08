@@ -68,7 +68,7 @@
     <google.oauth.client.version>1.33.3</google.oauth.client.version>
     <flogger.system.backend.version>0.7.1</flogger.system.backend.version>
     <gcs.connector.version>hadoop3-2.2.21</gcs.connector.version>
-    <google.cloud.bigtable.version>1.17.1</google.cloud.bigtable.version>
+    <google.cloud.bigtable.version>2.18.3</google.cloud.bigtable.version>
     <google.cloud.bigquery.version>1.137.1</google.cloud.bigquery.version>
     <google.cloud.kms.version>2.0.2</google.cloud.kms.version>
     <google.cloud.pubsub.version>1.108.1</google.cloud.pubsub.version>
@@ -81,7 +81,7 @@
     <org.json.version>20260814</org.json.version>
     <guava.version>33.8.0-jre</guava.version>
     <hadoop.version>3.3.6</hadoop.version>
-    <hbase-shaded-server.version>1.4.13</hbase-shaded-server.version>
+    <hbase-shaded-mapreduce.version>2.6.6-hadoop3</hbase-shaded-mapreduce.version>
     <httpclient.version>4.5.14</httpclient.version>
     <httpcore.version>4.4.16</httpcore.version>
     <jackson.core.version>2.23.0</jackson.core.version>
@@ -407,27 +407,12 @@
     </dependency>
     <dependency>
       <groupId>com.google.cloud.bigtable</groupId>
-      <artifactId>bigtable-hbase-1.x-mapreduce</artifactId>
+      <artifactId>bigtable-hbase-2.x-hadoop</artifactId>
       <version>${google.cloud.bigtable.version}</version>
       <exclusions>
         <exclusion>
           <groupId>org.apache.hbase</groupId>
-          <artifactId>hbase-client</artifactId>
-        </exclusion>
-        <exclusion>
-          <groupId>org.apache.hbase</groupId>
-          <artifactId>hbase-server</artifactId>
-        </exclusion>
-        <exclusion>
-          <groupId>org.apache.hbase</groupId>
-          <artifactId>hbase-annotations</artifactId>
-        </exclusion>
-        <!-- bigtable-hbase-1.x-mapreduce version 1.17.1 has a dependency on hbase-common:1.4.12
-        which masks the shaded dependencies below . Exclude this dependency.
-        All the classes should be present in the shaded jars-->
-        <exclusion>
-          <groupId>org.apache.hbase</groupId>
-          <artifactId>hbase-common</artifactId>
+          <artifactId>*</artifactId>
         </exclusion>
         <exclusion>
           <groupId>org.apache.hadoop</groupId>
@@ -517,17 +502,18 @@
     </dependency>
     <dependency>
       <!--
-        Required by bigtable-hbase-1.x-mapreduce instead of excluded non-shaded version.
-        Shaded library is used to avoid dependency conflicts with Datastore module on protobuf-java dependency.
-        Bigtable requires version 2.x and Datastore module requires 3.x protocol.
-        hbase-shaded-server already bundles every HBase client, common, protocol, and MapReduce class;
-        omitting the redundant hbase-shaded-client artifact avoids packaging its unused shaded Jetty 6
-        (org.mortbay.jetty) classes and Maven metadata.
+        Required by bigtable-hbase-2.x-hadoop instead of excluded non-shaded version.
+        Shaded library is used to avoid dependency conflicts with Datastore module on protobuf-java dependency,
+        while excluding bundled Hadoop classes so the platform Hadoop 3.3.6 is used.
       -->
       <groupId>org.apache.hbase</groupId>
-      <artifactId>hbase-shaded-server</artifactId>
-      <version>${hbase-shaded-server.version}</version>
+      <artifactId>hbase-shaded-mapreduce</artifactId>
+      <version>${hbase-shaded-mapreduce.version}</version>
       <exclusions>
+        <exclusion>
+          <groupId>org.apache.hadoop</groupId>
+          <artifactId>*</artifactId>
+        </exclusion>
         <exclusion>
           <groupId>org.slf4j</groupId>
           <artifactId>slf4j-log4j12</artifactId>
@@ -539,10 +525,6 @@
         <exclusion>
           <groupId>org.apache.htrace</groupId>
           <artifactId>htrace-core</artifactId>
-        </exclusion>
-        <exclusion>
-          <groupId>org.apache.hadoop</groupId>
-          <artifactId>hadoop-common</artifactId>
         </exclusion>
       </exclusions>
     </dependency>
@@ -946,6 +928,13 @@
       <artifactId>proto-google-common-protos</artifactId>
       <version>2.8.3</version>
     </dependency>
+    <!-- Required at runtime by io.grpc:grpc-core, which declares perfmark-api at runtime scope
+         while maven-bundle-plugin only embeds compile-scope dependencies into lib/. -->
+    <dependency>
+      <groupId>io.perfmark</groupId>
+      <artifactId>perfmark-api</artifactId>
+      <version>0.23.0</version>
+    </dependency>
   </dependencies>
 
   <build>
@@ -1044,6 +1033,118 @@
         </executions>
       </plugin>
 
+      <!--
+        Cloud Bigtable plugins connect over gRPC via bigtable-hbase-2.x-hadoop and never start
+        HBase's embedded Jetty HTTP UI. Strip unused relocated Jetty 9.4 classes (CVE-2026-2332,
+        CVE-2026-10050, CVE-2024-6763), HBase daemon HTTP UI classes, and Jetty Maven metadata
+        from the embedded hbase-shaded-mapreduce JAR while keeping a minimal Jetty-free HttpServer
+        class literal target for TableMapReduceUtil.addHBaseDependencyJars.
+      -->
+      <plugin>
+        <groupId>org.apache.maven.plugins</groupId>
+        <artifactId>maven-antrun-plugin</artifactId>
+        <version>3.2.0</version>
+        <executions>
+          <execution>
+            <id>strip-jetty-from-hbase-shaded-mapreduce</id>
+            <phase>process-resources</phase>
+            <goals>
+              <goal>run</goal>
+            </goals>
+            <configuration>
+              <target>
+                <delete dir="${project.build.directory}/hbase-http-stub-src"/>
+                <delete dir="${project.build.directory}/hbase-http-stub-classes"/>
+                <delete dir="${project.build.directory}/stripped-hbase"/>
+                <mkdir dir="${project.build.directory}/hbase-http-stub-src/org/apache/hadoop/hbase/http"/>
+                <mkdir dir="${project.build.directory}/hbase-http-stub-classes"/>
+                <mkdir dir="${project.build.directory}/stripped-hbase/lib"/>
+                <echo file="${project.build.directory}/hbase-http-stub-src/org/apache/hadoop/hbase/http/HttpServer.java">package org.apache.hadoop.hbase.http; public final class HttpServer { private HttpServer() {} }</echo>
+                <javac srcdir="${project.build.directory}/hbase-http-stub-src"
+                       destdir="${project.build.directory}/hbase-http-stub-classes"
+                       source="1.8"
+                       target="1.8"
+                       includeantruntime="false"
+                       debug="false"/>
+                <!-- Keep META-INF/MANIFEST.MF first so JarInputStream can read it. -->
+                <zip destfile="${project.build.directory}/stripped-hbase/lib/hbase-shaded-mapreduce-${hbase-shaded-mapreduce.version}.jar">
+                  <zipfileset src="${org.apache.hbase:hbase-shaded-mapreduce:jar}" includes="META-INF/MANIFEST.MF"/>
+                  <zipfileset src="${org.apache.hbase:hbase-shaded-mapreduce:jar}">
+                    <exclude name="META-INF/MANIFEST.MF"/>
+                    <exclude name="org/apache/hbase/thirdparty/org/eclipse/jetty/**"/>
+                    <exclude name="META-INF/maven/org.eclipse.jetty/**"/>
+                    <exclude name="META-INF/maven/org.apache.hbase.thirdparty/hbase-shaded-jetty/**"/>
+                    <exclude name="META-INF/maven/org.apache.hbase/hbase-http/**"/>
+                    <exclude name="META-INF/services/org.apache.hbase.thirdparty.org.eclipse.jetty.*"/>
+                    <exclude name="jetty-dir.css"/>
+                    <exclude name="org/apache/hadoop/hbase/shaded/org/apache/zookeeper/server/admin/JettyAdminServer*.class"/>
+                    <exclude name="org/apache/hadoop/hbase/http/**"/>
+                    <exclude name="org/apache/hadoop/hbase/master/http/**"/>
+                    <exclude name="org/apache/hadoop/hbase/regionserver/http/**"/>
+                    <exclude name="org/apache/hadoop/hbase/generated/**"/>
+                    <exclude name="org/apache/hadoop/hbase/tool/Canary*"/>
+                  </zipfileset>
+                  <fileset dir="${project.build.directory}/hbase-http-stub-classes"/>
+                </zip>
+              </target>
+            </configuration>
+          </execution>
+          <execution>
+            <id>replace-hbase-shaded-mapreduce-in-bundle</id>
+            <phase>package</phase>
+            <goals>
+              <goal>run</goal>
+            </goals>
+            <configuration>
+              <target>
+                <property name="bundle.jar" value="${project.build.directory}/${project.build.finalName}.jar"/>
+                <property name="hbase.jar.entry" value="lib/hbase-shaded-mapreduce-${hbase-shaded-mapreduce.version}.jar"/>
+                <property name="stripped.hbase.jar" value="${project.build.directory}/stripped-hbase/${hbase.jar.entry}"/>
+                <property name="repacked.bundle.jar" value="${project.build.directory}/repacked-bundle.jar"/>
+                <property name="bundle.check.dir" value="${project.build.directory}/bundle-hbase-check"/>
+                <fail message="Missing stripped HBase JAR: ${stripped.hbase.jar}">
+                  <condition>
+                    <not><available file="${stripped.hbase.jar}"/></not>
+                  </condition>
+                </fail>
+
+                <!--
+                  Always rebuild the bundle instead of using <jar update="true">, which skips entries
+                  whose source is not newer than the existing entry. The bundle manifest is copied
+                  unchanged and kept as the first entry.
+                -->
+                <delete file="${repacked.bundle.jar}"/>
+                <zip destfile="${repacked.bundle.jar}">
+                  <zipfileset src="${bundle.jar}" includes="META-INF/MANIFEST.MF"/>
+                  <zipfileset src="${bundle.jar}" excludes="META-INF/MANIFEST.MF,lib/hbase-shaded-mapreduce-*.jar"/>
+                  <zipfileset dir="${project.build.directory}/stripped-hbase" includes="${hbase.jar.entry}"/>
+                </zip>
+                <move file="${repacked.bundle.jar}" tofile="${bundle.jar}" overwrite="true"/>
+
+                <!-- Fail the build unless the bundle embeds exactly the stripped HBase JAR. -->
+                <delete dir="${bundle.check.dir}"/>
+                <unzip src="${bundle.jar}" dest="${bundle.check.dir}">
+                  <patternset includes="${hbase.jar.entry}"/>
+                </unzip>
+                <fail message="${bundle.jar} does not embed the stripped ${hbase.jar.entry}">
+                  <condition>
+                    <not><filesmatch file1="${stripped.hbase.jar}" file2="${bundle.check.dir}/${hbase.jar.entry}"/></not>
+                  </condition>
+                </fail>
+                <fail message="${bundle.jar} embeds an unexpected lib/hbase-shaded-mapreduce-*.jar">
+                  <condition>
+                    <resourcecount when="greater" count="0">
+                      <zipfileset src="${bundle.jar}" includes="lib/hbase-shaded-mapreduce-*.jar"
+                                  excludes="${hbase.jar.entry}"/>
+                    </resourcecount>
+                  </condition>
+                </fail>
+              </target>
+            </configuration>
+          </execution>
+        </executions>
+      </plugin>
+
       <plugin>
         <groupId>io.cdap</groupId>
         <artifactId>cdap-maven-plugin</artifactId>
@@ -1089,15 +1190,6 @@
                     loader, it prevents the class loader from being garbage collected leading
                     to leaks. If no implementation of TracingComponent is found at runtime,
                     Open Census uses a NoopTraceComponent.
-                  </message>
-                </bannedDependencies>
-                <bannedDependencies>
-                  <excludes>
-                    <exclude>org.apache.hbase:hbase-shaded-client</exclude>
-                  </excludes>
-                  <message>
-                    hbase-shaded-server already contains every HBase client class the Bigtable plugins use.
-                    hbase-shaded-client is redundant and bundles unused shaded Jetty 6 classes.
                   </message>
                 </bannedDependencies>
               </rules>
