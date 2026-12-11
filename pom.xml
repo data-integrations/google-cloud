@@ -690,6 +690,17 @@
         </exclusion>
       </exclusions>
     </dependency>
+    <!-- Avro XZCodec requires both org.tukaani:xz and commons-compress inside PluginClassLoader. -->
+    <dependency>
+      <groupId>org.tukaani</groupId>
+      <artifactId>xz</artifactId>
+      <version>1.10</version>
+    </dependency>
+    <dependency>
+      <groupId>org.apache.commons</groupId>
+      <artifactId>commons-compress</artifactId>
+      <version>1.26.2</version>
+    </dependency>
     <dependency>
       <groupId>com.fasterxml.jackson.core</groupId>
       <artifactId>jackson-databind</artifactId>
