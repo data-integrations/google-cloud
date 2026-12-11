@@ -16,6 +16,7 @@
 
 package io.cdap.plugin.gcp.common;
 
+import com.fasterxml.jackson.core.StreamReadConstraints;
 import com.google.api.client.json.GenericJson;
 import com.google.api.client.json.JsonObjectParser;
 import com.google.api.client.json.gson.GsonFactory;
@@ -75,6 +76,11 @@ import javax.annotation.Nullable;
 public class GCPUtils {
 
   private static final Logger LOG = LoggerFactory.getLogger(GCPUtils.class);
+  // BigQuery supports up to 100 MB rows (base64-encoded BYTES columns can reach ~134 MB).
+  // Jackson 2.15+ defaults StreamReadConstraints maxStringLength to 20 MB; raise the plugin-scoped
+  // default so google-http-client-jackson2's JacksonFactory can parse wide BigQuery REST JSON rows.
+  static final int BIGQUERY_MAX_JSON_STRING_LENGTH = 150_000_000;
+  private static final Object STREAM_READ_CONSTRAINTS_LOCK = new Object();
   public static final String FS_GS_PROJECT_ID = "fs.gs.project.id";
   private static final Gson GSON = new Gson();
   private static final Type SCOPES_TYPE = new TypeToken<List<String>>() { }.getType();
@@ -439,7 +445,27 @@ public class GCPUtils {
     return filtered;
   }
 
+  /**
+   * Ensures Jackson's default {@link StreamReadConstraints} permits BigQuery REST JSON string
+   * values up to {@link #BIGQUERY_MAX_JSON_STRING_LENGTH} characters. Because Jackson is bundled
+   * inside the plugin artifact, this override is scoped to the plugin's classloader.
+   */
+  public static void ensureBigQueryStreamReadConstraints() {
+    StreamReadConstraints current = StreamReadConstraints.defaults();
+    if (current.getMaxStringLength() >= BIGQUERY_MAX_JSON_STRING_LENGTH) {
+      return;
+    }
+    synchronized (STREAM_READ_CONSTRAINTS_LOCK) {
+      current = StreamReadConstraints.defaults();
+      if (current.getMaxStringLength() < BIGQUERY_MAX_JSON_STRING_LENGTH) {
+        StreamReadConstraints.overrideDefaultStreamReadConstraints(
+          current.rebuild().maxStringLength(BIGQUERY_MAX_JSON_STRING_LENGTH).build());
+      }
+    }
+  }
+
   public static BigQuery getBigQuery(String project, @Nullable Credentials credentials, @Nullable Integer readTimeout) {
+    ensureBigQueryStreamReadConstraints();
     BigQueryOptions.Builder bigqueryBuilder = BigQueryOptions.newBuilder().setProjectId(project);
     if (credentials != null) {
       Set<String> scopes = new HashSet<>(BIGQUERY_SCOPES);
