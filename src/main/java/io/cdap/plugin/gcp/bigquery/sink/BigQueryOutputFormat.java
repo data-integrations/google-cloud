@@ -715,6 +715,7 @@ public class BigQueryOutputFormat extends ForwardingBigQueryFileOutputFormat<Str
 
     private void updateTableSchema(TableReference tableRef) {
       LOG.debug("Update/Upsert table schema update");
+      GCPUtils.ensureBigQueryStreamReadConstraints();
       BigQuery bigquery = BigQueryOptions.getDefaultInstance().getService();
 
       TableId sourceTableId = TableId.of(temporaryTableReference.getDatasetId(), temporaryTableReference.getTableId());
