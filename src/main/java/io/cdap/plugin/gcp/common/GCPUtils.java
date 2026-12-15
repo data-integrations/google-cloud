@@ -26,7 +26,6 @@ import com.google.auth.Credentials;
 import com.google.auth.oauth2.ExternalAccountCredentials;
 import com.google.auth.oauth2.GoogleCredentials;
 import com.google.auth.oauth2.ServiceAccountCredentials;
-import com.google.bigtable.repackaged.com.google.gson.Gson;
 import com.google.cloud.bigquery.BigQuery;
 import com.google.cloud.bigquery.BigQueryOptions;
 import com.google.cloud.hadoop.fs.gcs.GoogleHadoopFS;
@@ -44,6 +43,8 @@ import com.google.common.collect.ImmutableList;
 import com.google.common.collect.ImmutableMap;
 import com.google.common.collect.ImmutableSet;
 import com.google.common.io.ByteStreams;
+import com.google.gson.Gson;
+import com.google.gson.JsonParseException;
 import com.google.gson.reflect.TypeToken;
 import io.cdap.cdap.etl.api.FailureCollector;
 import io.cdap.plugin.gcp.gcs.GCSPath;
@@ -63,6 +64,7 @@ import java.nio.charset.StandardCharsets;
 import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.Collection;
+import java.util.Collections;
 import java.util.HashMap;
 import java.util.HashSet;
 import java.util.List;
@@ -86,6 +88,7 @@ public class GCPUtils {
   public static final String FS_GS_PROJECT_ID = "fs.gs.project.id";
   private static final Gson GSON = new Gson();
   private static final Type SCOPES_TYPE = new TypeToken<List<String>>() { }.getType();
+  private static final Type MAP_STRING_STRING_TYPE = new TypeToken<Map<String, String>>() { }.getType();
   private static final String SERVICE_ACCOUNT_TYPE = "cdap.auth.service.account.type";
   private static final String SERVICE_ACCOUNT = "cdap.auth.service.account";
   public static final String SERVICE_ACCOUNT_SCOPES = "cdap.auth.service.account.scopes";
@@ -127,9 +130,11 @@ public class GCPUtils {
    * the environment the plugin runs in (for example, the service account of the CDAP system service during
    * pipeline validation) to be sent to an arbitrary endpoint or used to impersonate another identity.
    */
-  // TODO: Remove RESERVED_FS_PROPERTY_KEYS, RESERVED_FS_PROPERTY_PREFIXES, and the *ReservedFileSystemProp* helpers
-  // below in favor of io.cdap.plugin.format.FileSystemPropertiesValidator once cdap.plugin.version is bumped to a
-  // release that includes https://github.com/cdapio/hydrator-plugins/pull/2006.
+  // TODO: Remove RESERVED_FS_PROPERTY_KEYS, RESERVED_FS_PROPERTY_PREFIXES, isReservedFileSystemProperty(),
+  // parseFileSystemProperties(), parseAndValidateFileSystemProperties(), validateFileSystemProperties(), and
+  // removeReservedFileSystemProperties() below in favor of io.cdap.plugin.format.FileSystemPropertiesValidator once
+  // cdap.plugin.version is bumped to a release that includes https://github.com/cdapio/hydrator-plugins/pull/2006 as
+  // well as non-object JSON rejection and null key/value validation and filtering.
   private static final ImmutableSet<String> RESERVED_FS_PROPERTY_KEYS = ImmutableSet.of(
     // GCS API endpoint. The connector sends 'Authorization: Bearer <token>' to whatever is configured here.
     "fs.gs.storage.root.url",
@@ -361,7 +366,7 @@ public class GCPUtils {
   private static Map<String, String> getFileSystemProperties(String project, String serviceAccount,
                                                              String serviceAccountType, String path,
                                                              Map<String, String> properties) {
-    // The given properties can contain user-supplied entries. Reserved keys are rejected by
+    // The given properties can contain user-supplied entries. Reserved keys and null keys/values are rejected by
     // validateFileSystemProperties() at validation time; dropping them here as well guarantees they never reach
     // the Hadoop configuration, even for values that were resolved from macros after validation.
     properties = removeReservedFileSystemProperties(properties);
@@ -404,35 +409,97 @@ public class GCPUtils {
   }
 
   /**
-   * Validates that user-supplied file system properties do not set any reserved Hadoop configuration key.
-   * One failure is added to the collector for every reserved key found, so that all offending keys are reported
-   * at once.
+   * Parses user-supplied file system properties JSON into an unmodifiable map. Returns an empty map when the input
+   * is {@code null}, empty, whitespace-only, or the JSON {@code null} literal. Number and boolean values are
+   * converted to strings. A JSON {@code null} value stays in the map as a {@code null} value, so callers validate or
+   * filter the result before use.
    *
-   * @param properties the user-supplied file system properties, may be null
+   * @param fileSystemProperties JSON object string of file system properties, may be {@code null}
+   * @return an unmodifiable map of parsed file system properties, never {@code null}, may hold {@code null} values
+   * @throws IllegalArgumentException if the input is malformed JSON, is not a JSON object, repeats a key, or has an
+   *         object or array as a property value
+   */
+  public static Map<String, String> parseFileSystemProperties(@Nullable String fileSystemProperties) {
+    if (fileSystemProperties == null) {
+      return Collections.emptyMap();
+    }
+    String trimmed = fileSystemProperties.trim();
+    if (trimmed.isEmpty() || trimmed.equals("null")) {
+      return Collections.emptyMap();
+    }
+    if (!trimmed.startsWith("{")) {
+      throw new IllegalArgumentException("Unable to parse filesystem properties: expected a JSON object.");
+    }
+    try {
+      return Collections.unmodifiableMap(GSON.fromJson(trimmed, MAP_STRING_STRING_TYPE));
+    } catch (JsonParseException e) {
+      throw new IllegalArgumentException("Unable to parse filesystem properties: " + e.getMessage(), e);
+    }
+  }
+
+  /**
+   * Parses and validates user-supplied file system properties JSON, recording any JSON syntax, non-object JSON,
+   * reserved key, or {@code null} key/value errors to the given collector.
+   *
+   * @param fileSystemProperties JSON object string of file system properties, may be {@code null}
    * @param configProperty the name of the plugin property the file system properties were read from
-   * @param collector the failure collector to report reserved keys to
+   * @param collector the failure collector to report validation errors to
+   */
+  public static void parseAndValidateFileSystemProperties(@Nullable String fileSystemProperties,
+                                                          String configProperty,
+                                                          FailureCollector collector) {
+    Map<String, String> properties;
+    try {
+      properties = parseFileSystemProperties(fileSystemProperties);
+    } catch (IllegalArgumentException e) {
+      collector.addFailure("File system properties must be a valid json.", null)
+        .withConfigProperty(configProperty).withStacktrace(e.getStackTrace());
+      return;
+    }
+    validateFileSystemProperties(properties, configProperty, collector);
+  }
+
+  /**
+   * Validates that user-supplied file system properties do not set any reserved Hadoop configuration key or contain
+   * {@code null} keys or {@code null} values. One failure is added to the collector for every offending entry found,
+   * so that all invalid entries are reported at once.
+   *
+   * @param properties the user-supplied file system properties, may be {@code null}
+   * @param configProperty the name of the plugin property the file system properties were read from
+   * @param collector the failure collector to report invalid entries to
    */
   public static void validateFileSystemProperties(@Nullable Map<String, String> properties, String configProperty,
                                                   FailureCollector collector) {
     if (properties == null) {
       return;
     }
-    for (String key : properties.keySet()) {
-      if (isReservedFileSystemProperty(key)) {
+    for (Map.Entry<String, String> entry : properties.entrySet()) {
+      String key = entry.getKey();
+      if (key == null) {
+        collector.addFailure(
+          "File system property key cannot be null.",
+          "Remove the null key from the file system properties.").withConfigProperty(configProperty);
+      } else if (isReservedFileSystemProperty(key)) {
         collector.addFailure(
           String.format("File system property '%s' is reserved and cannot be overridden.", key),
           "Remove it from the file system properties.").withConfigProperty(configProperty);
+      } else if (entry.getValue() == null) {
+        collector.addFailure(
+          String.format("File system property '%s' cannot have a null value.", key),
+          "Provide a non-null string value or remove the property.").withConfigProperty(configProperty);
       }
     }
   }
 
   /**
-   * Returns a copy of the given user-supplied file system properties without reserved keys. Reserved keys are
-   * rejected at validation time; dropping them where the properties are copied into the Hadoop configuration as
-   * well guarantees that values resolved from macros after validation cannot reach the connector either.
+   * Returns a copy of the given user-supplied file system properties without reserved keys, {@code null} keys, or
+   * {@code null} values. Offending entries are rejected at validation time; dropping them where the properties are
+   * copied into the Hadoop configuration as well guarantees that values resolved from macros after validation cannot
+   * reach the connector or Hadoop configuration either.
    *
-   * @param properties user-supplied file system properties, may be null
-   * @return a new mutable map containing only the properties that are not reserved
+   * @param properties user-supplied file system properties, may be {@code null}
+   * @return a new mutable map containing only entries with non-{@code null}, non-reserved keys and non-{@code null}
+   *         values
    */
   public static Map<String, String> removeReservedFileSystemProperties(@Nullable Map<String, String> properties) {
     Map<String, String> filtered = new HashMap<>();
@@ -440,7 +507,7 @@ public class GCPUtils {
       return filtered;
     }
     for (Map.Entry<String, String> entry : properties.entrySet()) {
-      if (!isReservedFileSystemProperty(entry.getKey())) {
+      if (entry.getKey() != null && entry.getValue() != null && !isReservedFileSystemProperty(entry.getKey())) {
         filtered.put(entry.getKey(), entry.getValue());
       }
     }

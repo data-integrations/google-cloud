@@ -22,9 +22,6 @@ import com.google.cloud.storage.Bucket;
 import com.google.cloud.storage.Storage;
 import com.google.cloud.storage.StorageException;
 import com.google.common.base.Strings;
-import com.google.gson.Gson;
-import com.google.gson.JsonSyntaxException;
-import com.google.gson.reflect.TypeToken;
 import io.cdap.cdap.api.annotation.Description;
 import io.cdap.cdap.api.annotation.Macro;
 import io.cdap.cdap.api.annotation.Metadata;
@@ -457,12 +454,8 @@ public class GCSBatchSink extends AbstractFileSink<GCSBatchSink.GCSBatchSinkConf
           .withStacktrace(e.getStackTrace());
       }
 
-      try {
-        Map<String, String> fileSystemProperties = getFileSystemProperties();
-        GCPUtils.validateFileSystemProperties(fileSystemProperties, NAME_FS_PROPERTIES, collector);
-      } catch (IllegalArgumentException e) {
-        collector.addFailure("File system properties must be a valid json.", null)
-          .withConfigProperty(NAME_FS_PROPERTIES).withStacktrace(e.getStackTrace());
+      if (!containsMacro(NAME_FS_PROPERTIES)) {
+        GCPUtils.parseAndValidateFileSystemProperties(fileSystemProperties, NAME_FS_PROPERTIES, collector);
       }
     }
 
@@ -637,15 +630,7 @@ public class GCSBatchSink extends AbstractFileSink<GCSBatchSink.GCSBatchSinkConf
     }
 
     public Map<String, String> getFileSystemProperties() {
-      if (fileSystemProperties == null || fileSystemProperties.isEmpty()) {
-        return Collections.emptyMap();
-      }
-      try {
-        return new Gson().fromJson(fileSystemProperties, new TypeToken<Map<String, String>>() {
-        }.getType());
-      } catch (JsonSyntaxException e) {
-        throw new IllegalArgumentException("Unable to parse filesystem properties: " + e.getMessage(), e);
-      }
+      return GCPUtils.parseFileSystemProperties(fileSystemProperties);
     }
 
     @Nullable
