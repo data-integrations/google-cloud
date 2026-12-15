@@ -34,8 +34,12 @@ It can be found on the Dashboard in the Google Cloud Platform Console.
 **Column Mappings**: Mappings from Bigtable column name to record field. 
 Column names must be formatted as 'family:qualifier'.
 
-**Bigtable Options**: Additional connection properties for Bigtable. 
-Full list of allowed properties: https://cloud.google.com/bigtable/docs/hbase-client/javadoc/constant-values.
+**Bigtable Options**: Additional connection properties for Bigtable.
+Supported client tuning properties are listed at https://cloud.google.com/bigtable/docs/hbase-client/javadoc/constant-values.
+For security, the following properties and values are restricted:
+* **Blocked keys and prefixes**: `google.bigtable.auth.*`, `google.bigtable.emulator.endpoint.host`, `google.bigtable.use.plaintext.negotiation`, `hbase.mapred.output.*`, `hbase.client.connection.impl`, `hbase.client.async.connection.impl`, `hbase.client.registry.impl`, `hbase.client.userprovider.class`, `hbase.mapreduce.tableoutputformat.output.committer.class`, `hbase.security.*`, `hadoop.security.*`, `fs.gs.*`, and reserved GCS/Hadoop filesystem properties.
+* **Restricted endpoint values**: `google.bigtable.endpoint.host` and `google.bigtable.admin.endpoint.host` must be valid `*.googleapis.com` hostnames (for example `bigtable.googleapis.com` or Private Service Connect `*.p.googleapis.com` endpoints); `google.bigtable.endpoint.port` must be `443`; `google.bigtable.jwt.audience` must be a valid `https://*.googleapis.com/` URL.
+* **Variable substitution**: Option values cannot contain Hadoop variable substitution syntax (`${...}`).
 
 **Scan Row Start**: Scan start row.
 

@@ -24,15 +24,20 @@ import com.sun.net.httpserver.HttpServer;
 import org.junit.After;
 import org.junit.Assert;
 import org.junit.Before;
+import org.junit.Rule;
 import org.junit.Test;
+import org.junit.rules.TemporaryFolder;
 
 import java.io.ByteArrayInputStream;
+import java.io.File;
 import java.io.IOException;
 import java.io.InputStream;
 import java.io.OutputStream;
 import java.net.InetSocketAddress;
 import java.nio.charset.StandardCharsets;
+import java.nio.file.Files;
 import java.security.KeyPairGenerator;
+import java.util.Arrays;
 import java.util.Base64;
 import java.util.Collections;
 import java.util.concurrent.atomic.AtomicInteger;
@@ -46,6 +51,9 @@ public class GCPUtilsTest {
   private static final String IMPERSONATION_URL = "https://iamcredentials.googleapis.com/v1/projects/-/"
     + "serviceAccounts/sa@p.iam.gserviceaccount.com:generateAccessToken";
   private static final String FAKE_SA_TOKEN = "fake-service-agent-token";
+
+  @Rule
+  public TemporaryFolder temporaryFolder = new TemporaryFolder();
 
   // local stand-ins for the GCE metadata server and a non-Google token exchange endpoint
   private HttpServer metadataServer;
@@ -282,6 +290,72 @@ public class GCPUtilsTest {
       Assert.assertEquals(json, expected.getClass(), actual.getClass());
       Assert.assertEquals(json, expected.getMessage(), actual.getMessage());
     }
+  }
+
+  @Test
+  public void testOversizedServiceAccountFileIsRejected() throws Exception {
+    File oversizedFile = temporaryFolder.newFile("oversized-sa.json");
+    String sentinel = "SECRET_SENTINEL_CONTENT";
+    byte[] content = new byte[GCPUtils.MAX_SERVICE_ACCOUNT_BYTES + 1];
+    Arrays.fill(content, (byte) ' ');
+    byte[] sentinelBytes = sentinel.getBytes(StandardCharsets.UTF_8);
+    System.arraycopy(sentinelBytes, 0, content, 0, sentinelBytes.length);
+    Files.write(oversizedFile.toPath(), content);
+
+    IOException thrown = Assert.assertThrows(
+      IOException.class,
+      () -> GCPUtils.loadServiceAccountCredentials(oversizedFile.getAbsolutePath(), true));
+    Assert.assertTrue("Expected message to state size limit, got: " + thrown.getMessage(),
+                      thrown.getMessage().contains(String.valueOf(GCPUtils.MAX_SERVICE_ACCOUNT_BYTES)));
+    Assert.assertFalse("Exception message must not include file content",
+                       thrown.getMessage().contains(sentinel));
+  }
+
+  @Test
+  public void testOversizedServiceAccountJsonIsRejected() {
+    String sentinel = "SECRET_JSON_SENTINEL";
+    char[] padding = new char[GCPUtils.MAX_SERVICE_ACCOUNT_BYTES + 1 - sentinel.length()];
+    Arrays.fill(padding, ' ');
+    String oversizedJson = sentinel + new String(padding);
+
+    IOException thrown = Assert.assertThrows(
+      IOException.class,
+      () -> GCPUtils.loadServiceAccountCredentials(oversizedJson, false));
+    Assert.assertTrue("Expected message to state size limit, got: " + thrown.getMessage(),
+                      thrown.getMessage().contains(String.valueOf(GCPUtils.MAX_SERVICE_ACCOUNT_BYTES)));
+    Assert.assertFalse("Exception message must not include credential content",
+                       thrown.getMessage().contains(sentinel));
+  }
+
+  @Test
+  public void testServiceAccountAtExactMaxSizeAndNormalFileLoad() throws Exception {
+    String baseJson = "{\"type\":\"external_account\",\"audience\":\"identitynamespace:pool:provider\","
+      + "\"subject_token_type\":\"urn:ietf:params:oauth:token-type:jwt\","
+      + "\"token_url\":\"" + STS_URL + "\","
+      + "\"service_account_impersonation_url\":\"" + IMPERSONATION_URL + "\","
+      + "\"credential_source\":{\"file\":\"/var/run/secrets/tokens/gcp-ksa/token\"}}";
+
+    File normalFile = temporaryFolder.newFile("normal-sa.json");
+    Files.write(normalFile.toPath(), baseJson.getBytes(StandardCharsets.UTF_8));
+    GoogleCredentials normalCredentials =
+      GCPUtils.loadServiceAccountCredentials(normalFile.getAbsolutePath(), true);
+    Assert.assertTrue(normalCredentials instanceof ExternalAccountCredentials);
+
+    int paddingLength = GCPUtils.MAX_SERVICE_ACCOUNT_BYTES - baseJson.getBytes(StandardCharsets.UTF_8).length;
+    char[] spaces = new char[paddingLength];
+    Arrays.fill(spaces, ' ');
+    String exactMaxJson = baseJson.substring(0, baseJson.length() - 1) + new String(spaces) + "}";
+    byte[] exactMaxBytes = exactMaxJson.getBytes(StandardCharsets.UTF_8);
+    Assert.assertEquals(GCPUtils.MAX_SERVICE_ACCOUNT_BYTES, exactMaxBytes.length);
+
+    File exactMaxFile = temporaryFolder.newFile("exact-max-sa.json");
+    Files.write(exactMaxFile.toPath(), exactMaxBytes);
+
+    GoogleCredentials fromFile = GCPUtils.loadServiceAccountCredentials(exactMaxFile.getAbsolutePath(), true);
+    Assert.assertTrue(fromFile instanceof ExternalAccountCredentials);
+
+    GoogleCredentials fromJson = GCPUtils.loadServiceAccountCredentials(exactMaxJson, false);
+    Assert.assertTrue(fromJson instanceof ExternalAccountCredentials);
   }
 
   private String metadataUrl() {
