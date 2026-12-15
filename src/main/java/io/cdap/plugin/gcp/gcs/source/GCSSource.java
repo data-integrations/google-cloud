@@ -21,8 +21,6 @@ import com.google.cloud.storage.Bucket;
 import com.google.cloud.storage.Storage;
 import com.google.cloud.storage.StorageException;
 import com.google.common.base.Strings;
-import com.google.gson.Gson;
-import com.google.gson.reflect.TypeToken;
 import io.cdap.cdap.api.annotation.Description;
 import io.cdap.cdap.api.annotation.Macro;
 import io.cdap.cdap.api.annotation.Metadata;
@@ -51,9 +49,6 @@ import io.cdap.plugin.gcp.gcs.GCSErrorDetailsProvider;
 import io.cdap.plugin.gcp.gcs.GCSPath;
 import io.cdap.plugin.gcp.gcs.connector.GCSConnector;
 
-import java.lang.reflect.Type;
-import java.util.Collections;
-import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.Objects;
@@ -162,7 +157,7 @@ public class GCSSource extends AbstractFileSource<GCSSource.GCSSourceConfig> {
   @Override
   protected Map<String, String> getFileSystemProperties(BatchSourceContext context) {
     Map<String, String> properties = GCPUtils.getFileSystemProperties(config.connection, config.getPath(),
-                                                                      new HashMap<>(config.getFileSystemProperties()));
+                                                                      config.getFileSystemProperties());
     if (config.isCopyHeader()) {
       properties.put(PathTrackingInputFormat.COPY_HEADER, Boolean.TRUE.toString());
     }
@@ -218,9 +213,6 @@ public class GCSSource extends AbstractFileSource<GCSSource.GCSSourceConfig> {
     private static final String NAME_TERMINATE_IF_EMPTY_ROW = "terminateIfEmptyRow";
 
     private static final String DEFAULT_ENCRYPTED_METADATA_SUFFIX = ".metadata";
-
-    private static final Gson GSON = new Gson();
-    private static final Type MAP_STRING_STRING_TYPE = new TypeToken<Map<String, String>>() { }.getType();
 
     @Macro
     @Description("The path to read from. For example, gs://<bucket>/path/to/directory/")
@@ -307,13 +299,7 @@ public class GCSSource extends AbstractFileSource<GCSSource.GCSSourceConfig> {
         }
       }
       if (!containsMacro(NAME_FILE_SYSTEM_PROPERTIES)) {
-        try {
-          Map<String, String> fileSystemProperties = getFileSystemProperties();
-          GCPUtils.validateFileSystemProperties(fileSystemProperties, NAME_FILE_SYSTEM_PROPERTIES, collector);
-        } catch (Exception e) {
-          collector.addFailure("File system properties must be a valid json.", null)
-            .withConfigProperty(NAME_FILE_SYSTEM_PROPERTIES).withStacktrace(e.getStackTrace());
-        }
+        GCPUtils.parseAndValidateFileSystemProperties(fileSystemProperties, NAME_FILE_SYSTEM_PROPERTIES, collector);
       }
       if (!containsMacro(NAME_FILE_REGEX)) {
         try {
@@ -358,10 +344,7 @@ public class GCSSource extends AbstractFileSource<GCSSource.GCSSourceConfig> {
     }
 
     Map<String, String> getFileSystemProperties() {
-      if (fileSystemProperties == null) {
-        return Collections.emptyMap();
-      }
-      return GSON.fromJson(fileSystemProperties, MAP_STRING_STRING_TYPE);
+      return GCPUtils.parseFileSystemProperties(fileSystemProperties);
     }
   }
 }
