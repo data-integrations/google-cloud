@@ -22,10 +22,10 @@ import io.cdap.cdap.api.annotation.Macro;
 import io.cdap.cdap.api.annotation.Name;
 import io.cdap.cdap.etl.api.FailureCollector;
 import io.cdap.plugin.common.ConfigUtil;
+import io.cdap.plugin.gcp.bigtable.common.BigtableUtil;
 import io.cdap.plugin.gcp.bigtable.common.HBaseColumn;
 import io.cdap.plugin.gcp.common.GCPReferenceSinkConfig;
 
-import java.io.File;
 import java.util.Collections;
 import java.util.HashMap;
 import java.util.Map;
@@ -87,23 +87,26 @@ public final class BigtableSinkConfig extends GCPReferenceSinkConfig {
 
   public void validate(FailureCollector collector) {
     super.validate(collector);
-    if (!containsMacro(TABLE) && Strings.isNullOrEmpty(table)) {
-      collector.addFailure("Table name must be specified.", null).withConfigProperty(TABLE);
-    }
-    if (!containsMacro(INSTANCE) && Strings.isNullOrEmpty(instance)) {
-      collector.addFailure("Instance ID must be specified.", null).withConfigProperty(INSTANCE);
-    }
-    String serviceAccount = getServiceAccount();
-    if (!(containsMacro(NAME_SERVICE_ACCOUNT_FILE_PATH) || containsMacro(NAME_SERVICE_ACCOUNT_JSON)) &&
-      serviceAccount != null) {
-      if (isServiceAccountFilePath()) {
-        File serviceAccountFile = new File(serviceAccount);
-        if (!serviceAccountFile.exists()) {
-          collector.addFailure(String.format("Service account file '%s' does not exist.", serviceAccount),
-                               "Ensure the service account file is available on the local filesystem.")
-            .withConfigProperty(NAME_SERVICE_ACCOUNT_FILE_PATH);
-        }
+    if (!containsMacro(TABLE)) {
+      if (Strings.isNullOrEmpty(table)) {
+        collector.addFailure("Table name must be specified.", null).withConfigProperty(TABLE);
+      } else {
+        BigtableUtil.validateNoVarSubstitution(table, "Table name", TABLE, collector);
       }
+    }
+    if (!containsMacro(INSTANCE)) {
+      if (Strings.isNullOrEmpty(instance)) {
+        collector.addFailure("Instance ID must be specified.", null).withConfigProperty(INSTANCE);
+      } else {
+        BigtableUtil.validateNoVarSubstitution(instance, "Instance ID", INSTANCE, collector);
+      }
+    }
+    if (!containsMacro(NAME_PROJECT)) {
+      BigtableUtil.validateNoVarSubstitution(project, "Project ID", NAME_PROJECT, collector);
+    }
+    BigtableUtil.validateServiceAccount(this, collector);
+    if (!containsMacro(BIGTABLE_OPTIONS)) {
+      BigtableUtil.validateBigtableOptions(bigtableOptions, BIGTABLE_OPTIONS, collector);
     }
   }
 
