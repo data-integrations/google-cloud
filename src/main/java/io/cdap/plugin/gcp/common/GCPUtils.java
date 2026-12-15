@@ -16,6 +16,7 @@
 
 package io.cdap.plugin.gcp.common;
 
+import com.fasterxml.jackson.core.StreamReadConstraints;
 import com.google.api.client.json.GenericJson;
 import com.google.api.client.json.JsonObjectParser;
 import com.google.api.client.json.gson.GsonFactory;
@@ -38,6 +39,7 @@ import com.google.cloud.storage.BucketInfo;
 import com.google.cloud.storage.Storage;
 import com.google.cloud.storage.StorageException;
 import com.google.cloud.storage.StorageOptions;
+import com.google.common.annotations.VisibleForTesting;
 import com.google.common.collect.ImmutableList;
 import com.google.common.collect.ImmutableMap;
 import com.google.common.collect.ImmutableSet;
@@ -75,6 +77,12 @@ import javax.annotation.Nullable;
 public class GCPUtils {
 
   private static final Logger LOG = LoggerFactory.getLogger(GCPUtils.class);
+  // BigQuery supports up to 100 MB rows (base64-encoded BYTES columns can reach ~134 MB).
+  // Jackson 2.15+ defaults StreamReadConstraints maxStringLength to 20 MB; raise the plugin-scoped
+  // default so google-http-client-jackson2's JacksonFactory can parse wide BigQuery REST JSON rows.
+  @VisibleForTesting
+  static final int BIGQUERY_MAX_JSON_STRING_LENGTH = 150_000_000;
+  private static final Object STREAM_READ_CONSTRAINTS_LOCK = new Object();
   public static final String FS_GS_PROJECT_ID = "fs.gs.project.id";
   private static final Gson GSON = new Gson();
   private static final Type SCOPES_TYPE = new TypeToken<List<String>>() { }.getType();
@@ -439,7 +447,40 @@ public class GCPUtils {
     return filtered;
   }
 
+  /**
+   * Lazy holder so {@link StreamReadConstraints} is only resolved when configured, preventing
+   * {@link LinkageError} during {@link GCPUtils} class loading on classpaths with Jackson &lt; 2.15.2.
+   */
+  private static final class JacksonStreamReadConstraintsConfigurer {
+    private static void configure() {
+      synchronized (STREAM_READ_CONSTRAINTS_LOCK) {
+        StreamReadConstraints current = StreamReadConstraints.defaults();
+        if (current.getMaxStringLength() < BIGQUERY_MAX_JSON_STRING_LENGTH) {
+          StreamReadConstraints.overrideDefaultStreamReadConstraints(
+            current.rebuild().maxStringLength(BIGQUERY_MAX_JSON_STRING_LENGTH).build());
+        }
+      }
+    }
+  }
+
+  /**
+   * Ensures Jackson's default {@link StreamReadConstraints} permits BigQuery REST JSON string
+   * values up to {@link #BIGQUERY_MAX_JSON_STRING_LENGTH} characters. Because Jackson is bundled
+   * inside the plugin artifact, this raises the limit for every Jackson parser in the
+   * {@code google-cloud} plugin classloader (not only BigQuery). This workaround can be removed
+   * once {@code google-cloud-bigquery} is upgraded to 2.x (which uses {@code GsonFactory}).
+   */
+  public static void ensureBigQueryStreamReadConstraints() {
+    try {
+      JacksonStreamReadConstraintsConfigurer.configure();
+    } catch (LinkageError e) {
+      LOG.warn("Unable to raise Jackson StreamReadConstraints maxStringLength; " +
+                 "an incompatible Jackson version may be on the classpath.", e);
+    }
+  }
+
   public static BigQuery getBigQuery(String project, @Nullable Credentials credentials, @Nullable Integer readTimeout) {
+    ensureBigQueryStreamReadConstraints();
     BigQueryOptions.Builder bigqueryBuilder = BigQueryOptions.newBuilder().setProjectId(project);
     if (credentials != null) {
       Set<String> scopes = new HashSet<>(BIGQUERY_SCOPES);
