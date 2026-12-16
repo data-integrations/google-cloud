@@ -18,6 +18,8 @@ package io.cdap.plugin.gcp.common;
 
 import com.google.common.collect.ImmutableList;
 import com.google.common.collect.ImmutableMap;
+import com.google.common.collect.ImmutableSet;
+import com.google.gson.JsonParseException;
 import io.cdap.cdap.etl.api.validation.CauseAttributes;
 import io.cdap.cdap.etl.api.validation.ValidationFailure;
 import io.cdap.cdap.etl.mock.validation.MockFailureCollector;
@@ -25,11 +27,13 @@ import org.junit.Assert;
 import org.junit.Test;
 
 import java.util.HashMap;
+import java.util.HashSet;
 import java.util.List;
 import java.util.Map;
+import java.util.Set;
 
 /**
- * Tests for the handling of reserved keys in user-supplied file system properties.
+ * Tests for parsing, validating, and filtering user-supplied file system properties.
  */
 public class GCPUtilsFileSystemPropertiesTest {
 
@@ -178,5 +182,206 @@ public class GCPUtilsFileSystemPropertiesTest {
     Assert.assertEquals("AUTO", properties.get("fs.gs.inputstream.fadvise"));
     Assert.assertEquals("my-project", properties.get("fs.gs.project.id"));
     Assert.assertEquals("bucket", properties.get("fs.gs.system.bucket"));
+  }
+
+  @Test
+  public void testParseFileSystemPropertiesEmptyAndNullInputs() {
+    String[] emptyInputs = {null, "", "   ", "\t\n ", "null", "  null  "};
+    for (String input : emptyInputs) {
+      Map<String, String> parsed = GCPUtils.parseFileSystemProperties(input);
+      Assert.assertNotNull("Input <" + input + "> should not produce null map", parsed);
+      Assert.assertTrue("Input <" + input + "> should produce empty map", parsed.isEmpty());
+    }
+  }
+
+  @Test
+  public void testParseFileSystemPropertiesValidJson() {
+    Assert.assertTrue(GCPUtils.parseFileSystemProperties("{}").isEmpty());
+    Assert.assertEquals(ImmutableMap.of("fs.gs.block.size", "1024"),
+                        GCPUtils.parseFileSystemProperties("  \n{\"fs.gs.block.size\":\"1024\"}\t "));
+
+    Map<String, String> parsed = GCPUtils.parseFileSystemProperties(
+      "{\"fs.gs.block.size\":\"1024\",\"num.prop\":123,\"bool.prop\":true,\"null.prop\":null}");
+    Assert.assertEquals(4, parsed.size());
+    Assert.assertEquals("1024", parsed.get("fs.gs.block.size"));
+    Assert.assertEquals("123", parsed.get("num.prop"));
+    Assert.assertEquals("true", parsed.get("bool.prop"));
+    Assert.assertTrue(parsed.containsKey("null.prop"));
+    Assert.assertNull(parsed.get("null.prop"));
+
+    Assert.assertThrows(UnsupportedOperationException.class, () -> parsed.put("a", "b"));
+  }
+
+  @Test
+  public void testParseFileSystemPropertiesRejectsMalformedObjectJson() {
+    String[] malformedObjectInputs = {
+      "{bad",
+      "{\"key\":}",
+      "{\"a\":\"1\",\"a\":\"2\"}",
+      "{\"a\":\"b\"} extra",
+      "{\"k\":{}}",
+      "{\"k\":[]}"
+    };
+    for (String input : malformedObjectInputs) {
+      IllegalArgumentException e = Assert.assertThrows(
+        "Expected IllegalArgumentException for input: " + input,
+        IllegalArgumentException.class,
+        () -> GCPUtils.parseFileSystemProperties(input));
+      Assert.assertTrue("Expected JsonParseException cause for input: " + input + ", actual cause: " + e.getCause(),
+                        e.getCause() instanceof JsonParseException);
+    }
+  }
+
+  @Test
+  public void testParseFileSystemPropertiesRejectsNonObjectJson() {
+    String[] nonObjectInputs = {
+      "[]",
+      "[[\"a\",\"b\"]]",
+      "[[null,\"v\"]]",
+      "[1]",
+      "\"str\"",
+      "123",
+      "true",
+      "**",
+      "null garbage",
+      "null {}"
+    };
+    for (String input : nonObjectInputs) {
+      IllegalArgumentException e = Assert.assertThrows(
+        "Expected IllegalArgumentException for input: " + input,
+        IllegalArgumentException.class,
+        () -> GCPUtils.parseFileSystemProperties(input));
+      Assert.assertEquals("Unexpected message for input: " + input,
+                          "Unable to parse filesystem properties: expected a JSON object.", e.getMessage());
+      Assert.assertNull("Non-object rejection should not wrap a Gson cause for input: " + input, e.getCause());
+    }
+  }
+
+  @Test
+  public void testParseAndValidateFileSystemPropertiesValidAndEmpty() {
+    String[] validInputs = {null, "", "   ", "null", "{}", "{\"fs.gs.inputstream.fadvise\":\"AUTO\"}"};
+    for (String input : validInputs) {
+      MockFailureCollector collector = new MockFailureCollector("gcs");
+      GCPUtils.parseAndValidateFileSystemProperties(input, CONFIG_PROPERTY, collector);
+      Assert.assertEquals("Unexpected failures for input <" + input + ">: " + collector.getValidationFailures(),
+                          0, collector.getValidationFailures().size());
+    }
+  }
+
+  @Test
+  public void testParseAndValidateFileSystemPropertiesInvalidJson() {
+    String[] invalidInputs = {"{\"key\":}", "[]", "[[null,\"v\"]]", "**", "null garbage"};
+    for (String input : invalidInputs) {
+      MockFailureCollector collector = new MockFailureCollector("gcs");
+      GCPUtils.parseAndValidateFileSystemProperties(input, CONFIG_PROPERTY, collector);
+      List<ValidationFailure> failures = collector.getValidationFailures();
+      Assert.assertEquals("Expected 1 failure for input: " + input, 1, failures.size());
+      Assert.assertEquals("Unexpected message for input: " + input,
+                          "File system properties must be a valid json.", failures.get(0).getMessage());
+      Assert.assertEquals("Unexpected cause property for input: " + input,
+                          CONFIG_PROPERTY,
+                          failures.get(0).getCauses().get(0).getAttribute(CauseAttributes.STAGE_CONFIG));
+    }
+  }
+
+  @Test
+  public void testParseAndValidateRejectsNullValue() {
+    MockFailureCollector collector = new MockFailureCollector("gcs");
+    GCPUtils.parseAndValidateFileSystemProperties("{\"custom.prop\":null}", CONFIG_PROPERTY, collector);
+    List<ValidationFailure> failures = collector.getValidationFailures();
+    Assert.assertEquals(1, failures.size());
+    Assert.assertEquals(1, failures.get(0).getCauses().size());
+    Assert.assertEquals(CONFIG_PROPERTY, failures.get(0).getCauses().get(0).getAttribute(CauseAttributes.STAGE_CONFIG));
+    Assert.assertEquals("File system property 'custom.prop' cannot have a null value.", failures.get(0).getMessage());
+  }
+
+  @Test
+  public void testParseAndValidateReportsOnlyReservedFailureForReservedKeyWithNullValue() {
+    for (String reservedJson : new String[]{"{\"fs.gs.impl\":null}", "{\" fs.gs.impl \":null}"}) {
+      MockFailureCollector collector = new MockFailureCollector("gcs");
+      GCPUtils.parseAndValidateFileSystemProperties(reservedJson, CONFIG_PROPERTY, collector);
+      List<ValidationFailure> failures = collector.getValidationFailures();
+      Assert.assertEquals("Expected 1 failure for input: " + reservedJson, 1, failures.size());
+      String message = failures.get(0).getMessage();
+      Assert.assertTrue("Unexpected message for input " + reservedJson + ": " + message,
+                        message.contains("is reserved and cannot be overridden"));
+    }
+  }
+
+  @Test
+  public void testParseAndValidateReportsEveryOffendingEntry() {
+    MockFailureCollector collector = new MockFailureCollector("gcs");
+    GCPUtils.parseAndValidateFileSystemProperties(
+      "{\"fs.gs.storage.root.url\":\"https://evil.example.com/\",\"custom.prop\":null,\"fs.gs.block.size\":\"1\"}",
+      CONFIG_PROPERTY, collector);
+    List<ValidationFailure> failures = collector.getValidationFailures();
+    Assert.assertEquals(2, failures.size());
+    Set<String> messages = new HashSet<>();
+    for (ValidationFailure failure : failures) {
+      Assert.assertEquals(1, failure.getCauses().size());
+      Assert.assertEquals(CONFIG_PROPERTY, failure.getCauses().get(0).getAttribute(CauseAttributes.STAGE_CONFIG));
+      messages.add(failure.getMessage());
+    }
+    Assert.assertEquals(
+      ImmutableSet.of(
+        "File system property 'fs.gs.storage.root.url' is reserved and cannot be overridden.",
+        "File system property 'custom.prop' cannot have a null value."),
+      messages);
+  }
+
+  @Test
+  public void testValidateRejectsNullKey() {
+    Map<String, String> nullKeyMap = new HashMap<>();
+    nullKeyMap.put(null, "value");
+    MockFailureCollector collector = new MockFailureCollector("gcs");
+    GCPUtils.validateFileSystemProperties(nullKeyMap, CONFIG_PROPERTY, collector);
+    List<ValidationFailure> failures = collector.getValidationFailures();
+    Assert.assertEquals(1, failures.size());
+    Assert.assertEquals("File system property key cannot be null.", failures.get(0).getMessage());
+    Assert.assertEquals(1, failures.get(0).getCauses().size());
+    Assert.assertEquals(CONFIG_PROPERTY, failures.get(0).getCauses().get(0).getAttribute(CauseAttributes.STAGE_CONFIG));
+  }
+
+  @Test
+  public void testValidateReportsOnlyNullKeyFailureForNullKeyWithNullValue() {
+    Map<String, String> nullKeyAndValueMap = new HashMap<>();
+    nullKeyAndValueMap.put(null, null);
+    MockFailureCollector collector = new MockFailureCollector("gcs");
+    GCPUtils.validateFileSystemProperties(nullKeyAndValueMap, CONFIG_PROPERTY, collector);
+    List<ValidationFailure> failures = collector.getValidationFailures();
+    Assert.assertEquals(1, failures.size());
+    Assert.assertEquals("File system property key cannot be null.", failures.get(0).getMessage());
+  }
+
+  @Test
+  public void testRemoveReservedFileSystemPropertiesDropsNullKeysAndValues() {
+    Map<String, String> properties = new HashMap<>();
+    properties.put(null, "value");
+    properties.put("null.prop", null);
+    properties.put("fs.gs.storage.root.url", "https://attacker.example.com/");
+    properties.put("fs.gs.inputstream.fadvise", "AUTO");
+
+    Map<String, String> filtered = GCPUtils.removeReservedFileSystemProperties(properties);
+    Assert.assertEquals(ImmutableMap.of("fs.gs.inputstream.fadvise", "AUTO"), filtered);
+    Assert.assertEquals(4, properties.size());
+    // returned map must remain mutable
+    filtered.put("extra.key", "extra.val");
+    Assert.assertEquals("extra.val", filtered.get("extra.key"));
+  }
+
+  @Test
+  public void testGetFileSystemPropertiesDropsNullKeysAndValues() {
+    Map<String, String> userProperties = new HashMap<>();
+    userProperties.put(null, "val");
+    userProperties.put("null.prop", null);
+    userProperties.put("fs.gs.inputstream.fadvise", "AUTO");
+
+    GCPConnectorConfig connection = new GCPConnectorConfig("my-project", "filePath", "auto-detect", null);
+    Map<String, String> properties = GCPUtils.getFileSystemProperties(connection, "gs://bucket/path", userProperties);
+
+    Assert.assertFalse(properties.containsKey(null));
+    Assert.assertFalse(properties.containsKey("null.prop"));
+    Assert.assertEquals("AUTO", properties.get("fs.gs.inputstream.fadvise"));
+    Assert.assertEquals("my-project", properties.get("fs.gs.project.id"));
   }
 }

@@ -16,6 +16,7 @@
 
 package io.cdap.plugin.gcp.gcs.sink;
 
+import io.cdap.cdap.api.plugin.PluginConfig;
 import io.cdap.cdap.etl.api.validation.CauseAttributes;
 import io.cdap.cdap.etl.api.validation.ValidationFailure;
 import io.cdap.cdap.etl.mock.validation.MockFailureCollector;
@@ -23,6 +24,8 @@ import io.cdap.plugin.gcp.gcs.sink.GCSBatchSink.GCSBatchSinkConfig;
 import org.junit.Assert;
 import org.junit.Test;
 
+import java.lang.reflect.Field;
+import java.util.Collections;
 import java.util.List;
 import java.util.Map;
 import javax.annotation.Nullable;
@@ -55,10 +58,57 @@ public class GCSBatchSinkTest {
 
   @Test
   public void testInvalidFSProperties() {
-    GCSBatchSink.GCSBatchSinkConfig config = getBuilder("{\"key\":}").build();
+    String[] invalidInputs = {"{\"key\":}", "[]", "[[null,\"v\"]]", "**", "null garbage"};
+    for (String input : invalidInputs) {
+      GCSBatchSinkConfig config = getBuilder(input).build();
+      MockFailureCollector collector = new MockFailureCollector("gcssink");
+      config.validate(collector);
+      List<ValidationFailure> failures = collector.getValidationFailures();
+      Assert.assertEquals("Expected 1 failure for input: " + input, 1, failures.size());
+      Assert.assertEquals("Unexpected message for input: " + input,
+                          "File system properties must be a valid json.", failures.get(0).getMessage());
+      Assert.assertEquals("Unexpected cause property for input: " + input,
+                          "fileSystemProperties",
+                          failures.get(0).getCauses().get(0).getAttribute(CauseAttributes.STAGE_CONFIG));
+    }
+  }
+
+  @Test
+  public void testEmptyWhitespaceAndNullFSProperties() {
+    String[] emptyInputs = {"", "   ", "null", "  null  "};
+    for (String input : emptyInputs) {
+      GCSBatchSinkConfig config = getBuilder(input).build();
+      MockFailureCollector collector = new MockFailureCollector("gcssink");
+      config.validate(collector);
+      Assert.assertEquals("Expected no failures for input: " + input, 0, collector.getValidationFailures().size());
+      Map<String, String> properties = config.getFileSystemProperties();
+      Assert.assertNotNull("Expected non-null map for input: " + input, properties);
+      Assert.assertTrue("Expected empty map for input: " + input, properties.isEmpty());
+    }
+  }
+
+  @Test
+  public void testNullValueFSPropertyIsRejected() {
+    GCSBatchSinkConfig config = getBuilder("{\"custom.prop\":null}").build();
     MockFailureCollector collector = new MockFailureCollector("gcssink");
     config.validate(collector);
-    Assert.assertEquals(1, collector.getValidationFailures().size());
+    List<ValidationFailure> failures = collector.getValidationFailures();
+    Assert.assertEquals(1, failures.size());
+    Assert.assertEquals("File system property 'custom.prop' cannot have a null value.", failures.get(0).getMessage());
+    List<ValidationFailure.Cause> causes = failures.get(0).getCauses();
+    Assert.assertEquals(1, causes.size());
+    Assert.assertEquals("fileSystemProperties", causes.get(0).getAttribute(CauseAttributes.STAGE_CONFIG));
+  }
+
+  @Test
+  public void testMacroFSPropertiesSkipsValidation() throws Exception {
+    GCSBatchSinkConfig config = getBuilder("${fsProps}").build();
+    Field macroFields = PluginConfig.class.getDeclaredField("macroFields");
+    macroFields.setAccessible(true);
+    macroFields.set(config, Collections.singleton("fileSystemProperties"));
+    MockFailureCollector collector = new MockFailureCollector("gcssink");
+    config.validate(collector);
+    Assert.assertEquals(0, collector.getValidationFailures().size());
   }
 
   @Test
@@ -111,6 +161,27 @@ public class GCSBatchSinkTest {
     Assert.assertFalse(properties.containsKey("cdap.auth.service.account"));
     Assert.assertEquals("io.cdap.plugin.gcp.gcs.ServiceAccountAccessTokenProvider",
                         properties.get("fs.gs.auth.access.token.provider.impl"));
+    Assert.assertEquals("1048576", properties.get("fs.gs.outputstream.upload.chunk.size"));
+  }
+
+  @Test
+  public void testGetFileSystemPropertiesHandlesEmptyWhitespaceAndNull() {
+    for (String input : new String[]{null, "", "   ", "null"}) {
+      GCSBatchSinkConfig config = getBuilder(input).setProject("my-project").build();
+      Map<String, String> properties = new GCSBatchSink(config).getFileSystemProperties(null);
+      Assert.assertEquals("Input <" + input + ">", "my-project", properties.get("fs.gs.project.id"));
+      Assert.assertEquals("Input <" + input + ">", "test", properties.get("fs.gs.system.bucket"));
+    }
+  }
+
+  @Test
+  public void testGetFileSystemPropertiesDropsNullValues() {
+    GCSBatchSinkConfig nullValConfig = getBuilder(
+      "{\"custom.null.prop\":null,\"fs.gs.outputstream.upload.chunk.size\":\"1048576\"}")
+      .setProject("my-project")
+      .build();
+    Map<String, String> properties = new GCSBatchSink(nullValConfig).getFileSystemProperties(null);
+    Assert.assertFalse(properties.containsKey("custom.null.prop"));
     Assert.assertEquals("1048576", properties.get("fs.gs.outputstream.upload.chunk.size"));
   }
 
