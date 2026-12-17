@@ -16,11 +16,17 @@
 
 package io.cdap.plugin.gcp.bigtable.source;
 
+import io.cdap.plugin.gcp.bigtable.common.BigtableTestUtil;
+
+import java.util.Set;
+
 public final class BigtableSourceConfigBuilder {
   private String referenceName;
   private String project;
   private String serviceAccountType;
   private String serviceFilePath;
+  private String serviceAccountJson;
+  private Set<String> macroFields;
   private String table;
   private String instance;
   private String keyAlias;
@@ -57,6 +63,16 @@ public final class BigtableSourceConfigBuilder {
 
   public BigtableSourceConfigBuilder setServiceFilePath(String serviceFilePath) {
     this.serviceFilePath = serviceFilePath;
+    return this;
+  }
+
+  public BigtableSourceConfigBuilder setServiceAccountJson(String serviceAccountJson) {
+    this.serviceAccountJson = serviceAccountJson;
+    return this;
+  }
+
+  public BigtableSourceConfigBuilder setMacroFields(Set<String> macroFields) {
+    this.macroFields = macroFields;
     return this;
   }
 
@@ -116,7 +132,7 @@ public final class BigtableSourceConfigBuilder {
   }
 
   public BigtableSourceConfig build() {
-    return new BigtableSourceConfig(
+    BigtableSourceConfig config = new BigtableSourceConfig(
       referenceName,
       table,
       instance,
@@ -133,5 +149,7 @@ public final class BigtableSourceConfigBuilder {
       onError,
       schema
     );
+    BigtableTestUtil.applyTestFields(config, serviceAccountJson, macroFields);
+    return config;
   }
 }
