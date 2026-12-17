@@ -16,11 +16,17 @@
 
 package io.cdap.plugin.gcp.bigtable.sink;
 
+import io.cdap.plugin.gcp.bigtable.common.BigtableTestUtil;
+
+import java.util.Set;
+
 public final class BigtableSinkConfigBuilder {
   private String referenceName;
   private String project;
   private String serviceAccountType;
   private String serviceFilePath;
+  private String serviceAccountJson;
+  private Set<String> macroFields;
   private String table;
   private String instance;
   private String keyAlias;
@@ -54,6 +60,16 @@ public final class BigtableSinkConfigBuilder {
     return this;
   }
 
+  public BigtableSinkConfigBuilder setServiceAccountJson(String serviceAccountJson) {
+    this.serviceAccountJson = serviceAccountJson;
+    return this;
+  }
+
+  public BigtableSinkConfigBuilder setMacroFields(Set<String> macroFields) {
+    this.macroFields = macroFields;
+    return this;
+  }
+
   public BigtableSinkConfigBuilder setTable(String table) {
     this.table = table;
     return this;
@@ -80,16 +96,18 @@ public final class BigtableSinkConfigBuilder {
   }
 
   public BigtableSinkConfig build() {
-    return new BigtableSinkConfig(
-      referenceName, 
-      table, 
-      instance, 
+    BigtableSinkConfig config = new BigtableSinkConfig(
+      referenceName,
+      table,
+      instance,
       project,
       serviceAccountType,
-      serviceFilePath, 
-      keyAlias, 
-      columnMappings, 
+      serviceFilePath,
+      keyAlias,
+      columnMappings,
       bigtableOptions
     );
+    BigtableTestUtil.applyTestFields(config, serviceAccountJson, macroFields);
+    return config;
   }
 }

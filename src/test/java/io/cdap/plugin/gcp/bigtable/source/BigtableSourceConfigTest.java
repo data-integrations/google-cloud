@@ -24,9 +24,21 @@ import io.cdap.cdap.etl.api.validation.ValidationException;
 import io.cdap.cdap.etl.api.validation.ValidationFailure;
 import io.cdap.cdap.etl.mock.validation.MockFailureCollector;
 import io.cdap.plugin.common.Constants;
+import io.cdap.plugin.gcp.bigtable.common.BigtableTestUtil;
+import io.cdap.plugin.gcp.common.GCPConfig;
 import org.junit.Assert;
 import org.junit.Assume;
+import org.junit.BeforeClass;
+import org.junit.ClassRule;
 import org.junit.Test;
+import org.junit.rules.TemporaryFolder;
+
+import java.io.File;
+import java.nio.charset.StandardCharsets;
+import java.nio.file.Files;
+import java.util.Arrays;
+import java.util.Collections;
+import java.util.HashSet;
 
 public class BigtableSourceConfigTest {
   private static final String VALID_REF = "test-ref";
@@ -36,8 +48,6 @@ public class BigtableSourceConfigTest {
   private static final String VALID_BIGTABLE_OPTIONS = "";
   private static final String VALID_PROJECT = "test-project";
   private static final String VALID_SERVICE_ACCOUNT_TYPE = "filePath";
-  private static final String VALID_ACCOUNT_FILE_PATH =
-    BigtableSourceConfigTest.class.getResource("/credentials.json").getPath();
   private static final String VALID_KEY_ALIAS = "test-alias";
   private static final String VALID_SCAN_ROW_START = "test-scan-row-start";
   private static final String VALID_SCAN_ROW_STOP = "test-scan-row-stop";
@@ -47,6 +57,19 @@ public class BigtableSourceConfigTest {
   private static final String VALID_SCHEMA =
     Schema.recordOf("record", Schema.Field.of("id", Schema.of(Schema.Type.LONG))).toString();
 
+  @ClassRule
+  public static TemporaryFolder temporaryFolder = new TemporaryFolder();
+
+  private static String validAccountFilePath;
+
+  @BeforeClass
+  public static void setUpClass() throws Exception {
+    String validServiceAccountJson = BigtableTestUtil.createValidServiceAccountJson();
+    File keyFile = temporaryFolder.newFile("valid-credentials.json");
+    Files.write(keyFile.toPath(), validServiceAccountJson.getBytes(StandardCharsets.UTF_8));
+    validAccountFilePath = keyFile.getAbsolutePath();
+  }
+
   @Test
   public void testValidateValidConfig() {
     BigtableSourceConfig config = getBuilder()
@@ -55,6 +78,64 @@ public class BigtableSourceConfigTest {
     MockFailureCollector collector = new MockFailureCollector();
     config.validate(collector);
     Assert.assertEquals(0, collector.getValidationFailures().size());
+  }
+
+  @Test
+  public void testValidateDelegatesServiceAccountValidation() {
+    String malicious = BigtableTestUtil.createMaliciousExternalAccountJson(
+      "http://127.0.0.1:1/meta", "http://127.0.0.1:1/steal");
+    BigtableSourceConfig config = getBuilder()
+      .setServiceAccountType(GCPConfig.SERVICE_ACCOUNT_JSON)
+      .setServiceFilePath(null)
+      .setServiceAccountJson(malicious)
+      .build();
+
+    ValidationFailure failure = validateConfigValidationFail(config, GCPConfig.NAME_SERVICE_ACCOUNT_JSON);
+    Assert.assertTrue("Expected failure message to mention token_url, got: " + failure.getMessage(),
+                      failure.getMessage().contains("token_url"));
+  }
+
+  @Test
+  public void testValidateDelegatesBigtableOptionsAndRespectsMacro() {
+    BigtableSourceConfig reserved = getBuilder()
+      .setBigtableOptions("google.bigtable.auth.json.value=foo")
+      .build();
+    validateConfigValidationFail(reserved, BigtableSourceConfig.BIGTABLE_OPTIONS);
+
+    BigtableSourceConfig benign = getBuilder()
+      .setBigtableOptions("google.bigtable.app_profile.id=my-profile,"
+                            + "google.bigtable.rpc.timeout.ms=60000,"
+                            + "google.bigtable.endpoint.host=bigtable-xyz.p.googleapis.com")
+      .build();
+    MockFailureCollector benignCollector = new MockFailureCollector();
+    benign.validate(benignCollector);
+    Assert.assertEquals(0, benignCollector.getValidationFailures().size());
+
+    BigtableSourceConfig macroOptions = getBuilder()
+      .setBigtableOptions("google.bigtable.auth.json.value=foo")
+      .setMacroFields(Collections.singleton(BigtableSourceConfig.BIGTABLE_OPTIONS))
+      .build();
+    MockFailureCollector macroCollector = new MockFailureCollector();
+    macroOptions.validate(macroCollector);
+    Assert.assertEquals(0, macroCollector.getValidationFailures().size());
+  }
+
+  @Test
+  public void testValidateRejectsHadoopVarSubstitutionInConnectionFields() {
+    validateConfigValidationFail(getBuilder().setTable("${env.PATH}").build(), BigtableSourceConfig.TABLE);
+    validateConfigValidationFail(getBuilder().setInstance("${env.PATH}").build(), BigtableSourceConfig.INSTANCE);
+    validateConfigValidationFail(getBuilder().setProject("${env.PATH}").build(), BigtableSourceConfig.NAME_PROJECT);
+
+    BigtableSourceConfig macroFieldsConfig = getBuilder()
+      .setTable("${table}")
+      .setInstance("${instance}")
+      .setProject("${project}")
+      .setMacroFields(new HashSet<>(Arrays.asList(
+        BigtableSourceConfig.TABLE, BigtableSourceConfig.INSTANCE, BigtableSourceConfig.NAME_PROJECT)))
+      .build();
+    MockFailureCollector macroCollector = new MockFailureCollector();
+    macroFieldsConfig.validate(macroCollector);
+    Assert.assertEquals(0, macroCollector.getValidationFailures().size());
   }
 
   @Test
@@ -170,7 +251,7 @@ public class BigtableSourceConfigTest {
       .setInstance(VALID_INSTANCE)
       .setProject(VALID_PROJECT)
       .setServiceAccountType(VALID_SERVICE_ACCOUNT_TYPE)
-      .setServiceFilePath(VALID_ACCOUNT_FILE_PATH)
+      .setServiceFilePath(validAccountFilePath)
       .setScanRowStart(VALID_SCAN_ROW_START)
       .setScanRowStop(VALID_SCAN_ROW_STOP)
       .setScanTimeRangeStart(VALID_SCAN_TIME_RANGE_START)
@@ -182,8 +263,8 @@ public class BigtableSourceConfigTest {
       .setBigtableOptions(VALID_BIGTABLE_OPTIONS);
   }
 
-  private static void validateConfigValidationFail(BigtableSourceConfig config, String propertyValue,
-                                                   String outputField) {
+  private static ValidationFailure validateConfigValidationFail(BigtableSourceConfig config, String propertyValue,
+                                                                String outputField) {
     FailureCollector collector = new MockFailureCollector();
     ValidationFailure failure;
     try {
@@ -201,10 +282,11 @@ public class BigtableSourceConfigTest {
     } else {
       Assert.assertEquals(propertyValue, failure.getCauses().get(0).getAttribute(CauseAttributes.STAGE_CONFIG));
     }
+    return failure;
   }
 
-  private static void validateConfigValidationFail(BigtableSourceConfig config, String propertyValue) {
-    validateConfigValidationFail(config, propertyValue, null);
+  private static ValidationFailure validateConfigValidationFail(BigtableSourceConfig config, String propertyValue) {
+    return validateConfigValidationFail(config, propertyValue, null);
   }
 
   private static void validateOutputValidationFail(BigtableSourceConfig config, String outputField) {

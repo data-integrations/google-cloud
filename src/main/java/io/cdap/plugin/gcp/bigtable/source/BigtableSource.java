@@ -17,7 +17,7 @@
 package io.cdap.plugin.gcp.bigtable.source;
 
 import com.google.cloud.bigtable.hbase.BigtableConfiguration;
-import com.google.cloud.bigtable.hbase.BigtableOptionsFactory;
+import com.google.common.annotations.VisibleForTesting;
 import io.cdap.cdap.api.annotation.Description;
 import io.cdap.cdap.api.annotation.Name;
 import io.cdap.cdap.api.annotation.Plugin;
@@ -40,6 +40,7 @@ import io.cdap.plugin.common.ConfigUtil;
 import io.cdap.plugin.common.LineageRecorder;
 import io.cdap.plugin.common.SourceInputFormatProvider;
 import io.cdap.plugin.gcp.bigtable.common.BigtableErrorDetailsProvider;
+import io.cdap.plugin.gcp.bigtable.common.BigtableUtil;
 import io.cdap.plugin.gcp.bigtable.common.HBaseColumn;
 import org.apache.commons.lang3.ObjectUtils;
 import org.apache.hadoop.conf.Configuration;
@@ -86,11 +87,15 @@ public final class BigtableSource extends BatchSource<ImmutableBytesWritable, Re
     FailureCollector collector = stageConfigurer.getFailureCollector();
     config.validate(collector);
     Schema configuredSchema = config.getSchema(collector);
-    if (configuredSchema != null && config.connectionParamsConfigured()) {
+    // TODO(CDAP-21281): https://cdap.atlassian.net/browse/CDAP-21281 - Fixing or removing the inverted
+    // connectionParamsConfigured() predicate is deferred, so this connect block cannot run today.
+    if (collector.getValidationFailures().isEmpty()
+      && configuredSchema != null
+      && config.connectionParamsConfigured()) {
       try {
         Configuration conf = getConfiguration(collector);
         validateOutputSchema(conf, collector);
-      } catch (IOException e) {
+      } catch (IOException | RuntimeException e) {
         // Don't fail deployment on connection failure
         LOG.warn("Failed to validate output schema", e);
       }
@@ -104,17 +109,15 @@ public final class BigtableSource extends BatchSource<ImmutableBytesWritable, Re
     FailureCollector collector = context.getFailureCollector();
     config.validate(collector);
     Schema configuredSchema = config.getSchema(collector);
+    collector.getOrThrowException();
     Configuration conf = null;
     try {
       conf = getConfiguration(collector);
-
     } catch (IOException e) {
       collector.addFailure(
-        String.format("Failed to prepare configuration for job : %s", e.getMessage()), null)
-        .withConfigProperty(BigtableSourceConfig.BIGTABLE_OPTIONS)
-        .withStacktrace(e.getStackTrace());
-      collector.getOrThrowException();
+        String.format("Failed to prepare configuration for job: %s", e.getMessage()), null);
     }
+    collector.getOrThrowException();
     try {
       validateOutputSchema(conf, collector);
     } catch (IOException e) {
@@ -167,22 +170,12 @@ public final class BigtableSource extends BatchSource<ImmutableBytesWritable, Re
     }
   }
 
-  private Configuration getConfiguration(FailureCollector collector) throws IOException {
-    Configuration conf = new Configuration();
-    String serviceAccount = config.getServiceAccount();
-    if (serviceAccount != null) {
-      conf.setBoolean(BigtableOptionsFactory.BIGTABLE_USE_SERVICE_ACCOUNTS_KEY,
-                      BigtableOptionsFactory.BIGTABLE_USE_SERVICE_ACCOUNTS_DEFAULT);
-      if (config.isServiceAccountFilePath()) {
-        conf.set(BigtableOptionsFactory.BIGTABLE_SERVICE_ACCOUNT_JSON_KEYFILE_LOCATION_KEY, serviceAccount);
-      } else {
-        conf.set(BigtableOptionsFactory.BIGTABLE_SERVICE_ACCOUNT_JSON_VALUE_KEY, serviceAccount);
-      }
-    }
-    BigtableConfiguration.configure(conf, config.getProject(), config.instance);
+  @VisibleForTesting
+  Configuration getConfiguration(FailureCollector collector) throws IOException {
+    BigtableUtil.rejectVarSubstitution(config.table, "Table name");
+    Configuration conf = BigtableUtil.createConfiguration(config, config.instance, config.getBigtableOptions());
     conf.setBoolean(TableInputFormat.SHUFFLE_MAPS, true);
     conf.set(TableInputFormat.INPUT_TABLE, config.table);
-    config.getBigtableOptions().forEach(conf::set);
     Scan scan = getConfiguredScanForJob(collector);
     conf.set(TableInputFormat.SCAN, TableMapReduceUtil.convertScanToString(scan));
     return conf;

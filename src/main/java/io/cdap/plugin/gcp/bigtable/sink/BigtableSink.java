@@ -17,7 +17,7 @@
 package io.cdap.plugin.gcp.bigtable.sink;
 
 import com.google.cloud.bigtable.hbase.BigtableConfiguration;
-import com.google.cloud.bigtable.hbase.BigtableOptionsFactory;
+import com.google.common.annotations.VisibleForTesting;
 import com.google.common.collect.ImmutableSet;
 import io.cdap.cdap.api.annotation.Description;
 import io.cdap.cdap.api.annotation.Name;
@@ -38,6 +38,7 @@ import io.cdap.cdap.etl.api.exception.ErrorDetailsProviderSpec;
 import io.cdap.plugin.common.ConfigUtil;
 import io.cdap.plugin.common.LineageRecorder;
 import io.cdap.plugin.gcp.bigtable.common.BigtableErrorDetailsProvider;
+import io.cdap.plugin.gcp.bigtable.common.BigtableUtil;
 import io.cdap.plugin.gcp.bigtable.common.HBaseColumn;
 import io.cdap.plugin.gcp.common.SourceOutputFormatProvider;
 import org.apache.hadoop.conf.Configuration;
@@ -102,17 +103,21 @@ public final class BigtableSink extends BatchSink<StructuredRecord, ImmutableByt
     if (inputSchema != null) {
       validateInputSchema(inputSchema, collector);
     }
-    if (config.connectionParamsConfigured()) {
-      Configuration conf = getConfiguration();
-      try (Connection connection = BigtableConfiguration.connect(conf);
-           Admin admin = connection.getAdmin()) {
+    // TODO(CDAP-21281): https://cdap.atlassian.net/browse/CDAP-21281 - Fixing or removing the inverted
+    // connectionParamsConfigured() predicate is deferred, so this connect block cannot run today.
+    if (collector.getValidationFailures().isEmpty() && config.connectionParamsConfigured()) {
+      try {
+        Configuration conf = getConfiguration();
         TableName tableName = TableName.valueOf(config.table);
-        if (admin.tableExists(tableName)) {
-          validateExistingTable(connection, tableName, collector);
+        try (Connection connection = BigtableConfiguration.connect(conf);
+             Admin admin = connection.getAdmin()) {
+          if (admin.tableExists(tableName)) {
+            validateExistingTable(connection, tableName, collector);
+          }
         }
-      } catch (IOException e) {
+      } catch (IOException | RuntimeException e) {
         // Don't fail deployments due to connect failures
-        LOG.warn("Failed to connect to BigTable.", e);
+        LOG.warn("Failed to connect to Bigtable.", e);
       }
     }
   }
@@ -121,7 +126,15 @@ public final class BigtableSink extends BatchSink<StructuredRecord, ImmutableByt
   public void prepareRun(BatchSinkContext context) {
     FailureCollector collector = context.getFailureCollector();
     config.validate(collector);
-    Configuration conf = getConfiguration();
+    collector.getOrThrowException();
+    Configuration conf = null;
+    try {
+      conf = getConfiguration();
+    } catch (IOException e) {
+      collector.addFailure(
+        String.format("Failed to prepare configuration for job: %s", e.getMessage()), null);
+    }
+    collector.getOrThrowException();
     try (Connection connection = BigtableConfiguration.connect(conf);
          Admin admin = connection.getAdmin()) {
       TableName tableName = TableName.valueOf(config.table);
@@ -161,21 +174,11 @@ public final class BigtableSink extends BatchSink<StructuredRecord, ImmutableByt
     emitter.emit(new KeyValue<>(null, mutation));
   }
 
-  private Configuration getConfiguration() {
-    Configuration conf = new Configuration();
-    String serviceAccount = config.getServiceAccount();
-    if (serviceAccount != null) {
-      conf.setBoolean(BigtableOptionsFactory.BIGTABLE_USE_SERVICE_ACCOUNTS_KEY,
-                      BigtableOptionsFactory.BIGTABLE_USE_SERVICE_ACCOUNTS_DEFAULT);
-      if (config.isServiceAccountFilePath()) {
-        conf.set(BigtableOptionsFactory.BIGTABLE_SERVICE_ACCOUNT_JSON_KEYFILE_LOCATION_KEY, serviceAccount);
-      } else {
-        conf.set(BigtableOptionsFactory.BIGTABLE_SERVICE_ACCOUNT_JSON_VALUE_KEY, serviceAccount);
-      }
-    }
-    BigtableConfiguration.configure(conf, config.getProject(), config.instance);
+  @VisibleForTesting
+  Configuration getConfiguration() throws IOException {
+    BigtableUtil.rejectVarSubstitution(config.table, "Table name");
+    Configuration conf = BigtableUtil.createConfiguration(config, config.instance, config.getBigtableOptions());
     conf.set(TableOutputFormat.OUTPUT_TABLE, config.table);
-    config.getBigtableOptions().forEach(conf::set);
     return conf;
   }
 
