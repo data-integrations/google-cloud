@@ -33,10 +33,12 @@ import java.io.FileInputStream;
 import java.io.IOException;
 import java.io.InputStream;
 import java.lang.reflect.Method;
+import java.net.JarURLConnection;
 import java.net.URL;
 import java.net.URLClassLoader;
 import java.nio.charset.StandardCharsets;
 import java.util.ArrayList;
+import java.util.Collections;
 import java.util.Enumeration;
 import java.util.HashMap;
 import java.util.HashSet;
@@ -144,6 +146,25 @@ public class BigtableShadedJarPackagingTest {
   }
 
   @Test
+  public void testStrippedHBaseJarHasReplacedNettyAndGuavaAndNoJackson() throws Exception {
+    try (ZipFile zipFile = new ZipFile(findStrippedHBaseJar())) {
+      assertClassesComeFrom(zipFile, "hbase-shaded-netty", "META-INF/maven/io.netty/netty-common/pom.properties",
+                            "org/apache/hbase/thirdparty/io/netty/");
+      assertClassesComeFrom(zipFile, "hbase-shaded-miscellaneous",
+                            "META-INF/maven/com.google.guava/guava/pom.properties",
+                            "org/apache/hbase/thirdparty/com/google/common/");
+
+      for (ZipEntry entry : Collections.list(zipFile.entries())) {
+        String name = entry.getName();
+        Assert.assertFalse("Jackson core and databind should be stripped from JAR: " + name,
+                           !entry.isDirectory() && (name.contains("fasterxml/jackson/core/")
+                             || name.contains("fasterxml/jackson/databind/") || name.contains("/jackson-core/")
+                             || name.contains("/jackson-databind/")));
+      }
+    }
+  }
+
+  @Test
   public void testBigtableAndHBaseClassesLoadFromStrippedJar() throws Exception {
     File strippedJar = findStrippedHBaseJar();
     File upstreamJar = new File(Put.class.getProtectionDomain().getCodeSource().getLocation().toURI());
@@ -237,6 +258,42 @@ public class BigtableShadedJarPackagingTest {
       Assert.assertFalse("tmpjars should not include the upstream JAR: " + tmpJars,
                          tmpJars.contains(upstreamJar.getAbsolutePath()));
     }
+  }
+
+  /**
+   * Asserts that the stripped JAR has exactly the classes under {@code classPrefix}, and the same
+   * library version, as the given hbase-thirdparty artifact on the test classpath.
+   */
+  private static void assertClassesComeFrom(ZipFile strippedZip, String artifactId, String versionEntry,
+                                            String classPrefix) throws IOException {
+    try (ZipFile sourceZip = new ZipFile(findClasspathJar(artifactId, versionEntry))) {
+      Assert.assertArrayEquals("Library version should match " + artifactId,
+                               readEntry(sourceZip, versionEntry), readEntry(strippedZip, versionEntry));
+      Map<String, Long> expected = getClassChecksums(sourceZip, classPrefix);
+      Assert.assertFalse("Expected classes under " + classPrefix, expected.isEmpty());
+      Assert.assertEquals("Classes should match " + artifactId, expected,
+                          getClassChecksums(strippedZip, classPrefix));
+    }
+  }
+
+  private static File findClasspathJar(String artifactId, String entry) throws IOException {
+    for (URL url : Collections.list(BigtableShadedJarPackagingTest.class.getClassLoader().getResources(entry))) {
+      File jar = new File(((JarURLConnection) url.openConnection()).getJarFileURL().getPath());
+      if (jar.getName().startsWith(artifactId + "-")) {
+        return jar;
+      }
+    }
+    throw new AssertionError("Missing " + artifactId + " on the test classpath");
+  }
+
+  private static Map<String, Long> getClassChecksums(ZipFile zipFile, String classPrefix) {
+    Map<String, Long> checksums = new HashMap<>();
+    for (ZipEntry entry : Collections.list(zipFile.entries())) {
+      if (entry.getName().startsWith(classPrefix) && entry.getName().endsWith(CLASS_FILE_SUFFIX)) {
+        checksums.put(entry.getName(), entry.getCrc());
+      }
+    }
+    return checksums;
   }
 
   private static void assertClassAbsent(ClassLoader loader, String className) {
