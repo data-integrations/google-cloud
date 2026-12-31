@@ -1066,8 +1066,9 @@
         from the embedded hbase-shaded-mapreduce JAR while keeping a minimal Jetty-free HttpServer
         class literal target for TableMapReduceUtil.addHBaseDependencyJars.
         Also replace the relocated Netty and Guava with the hbase-thirdparty.version builds, which
-        use the same relocated packages, and drop the relocated Jackson core and databind, which
-        only ZooKeeper server tools use.
+        use the same relocated packages. Drop the relocated Jackson core and databind, which only
+        ZooKeeper server tools use, and ZooKeeper's own second copy of Netty, which it needs only
+        for its optional Netty transport and TLS.
       -->
       <plugin>
         <groupId>org.apache.maven.plugins</groupId>
@@ -1096,7 +1097,8 @@
                        includeantruntime="false"
                        debug="false"/>
                 <!-- Keep META-INF/MANIFEST.MF first so JarInputStream can read it. -->
-                <zip destfile="${project.build.directory}/stripped-hbase/lib/hbase-shaded-mapreduce-${hbase-shaded-mapreduce.version}.jar">
+                <zip destfile="${project.build.directory}/stripped-hbase/lib/hbase-shaded-mapreduce-${hbase-shaded-mapreduce.version}.jar"
+                     duplicate="fail">
                   <zipfileset src="${org.apache.hbase:hbase-shaded-mapreduce:jar}" includes="META-INF/MANIFEST.MF"/>
                   <zipfileset src="${org.apache.hbase:hbase-shaded-mapreduce:jar}">
                     <exclude name="META-INF/MANIFEST.MF"/>
@@ -1121,6 +1123,8 @@
                     <exclude name="META-INF/maven/com.fasterxml.jackson.core/jackson-databind/**"/>
                     <exclude name="META-INF/services/org.apache.hadoop.hbase.shaded.com.fasterxml.jackson.*"/>
                     <exclude name="META-INF/versions/*/com/fasterxml/jackson/**"/>
+                    <!-- ZooKeeper's own relocated Netty. -->
+                    <exclude name="org/apache/hadoop/hbase/shaded/io/netty/**"/>
                     <!-- Relocated Netty and Guava, replaced below. -->
                     <exclude name="org/apache/hbase/thirdparty/io/netty/**"/>
                     <exclude name="META-INF/io.netty.versions.properties"/>
@@ -1129,9 +1133,11 @@
                     <exclude name="META-INF/maven/org.apache.hbase.thirdparty/hbase-shaded-netty/**"/>
                     <exclude name="META-INF/native/*netty*"/>
                     <exclude name="META-INF/native-image/io.netty/**"/>
+                    <exclude name="META-INF/services/reactor.blockhound.integration.BlockHoundIntegration"/>
                     <exclude name="org/apache/hbase/thirdparty/com/google/common/**"/>
                     <exclude name="org/apache/hbase/thirdparty/com/google/thirdparty/**"/>
                     <exclude name="META-INF/maven/com.google.guava/**"/>
+                    <exclude name="META-INF/versions/9/module-info.class"/>
                   </zipfileset>
                   <zipfileset src="${org.apache.hbase.thirdparty:hbase-shaded-netty:jar}">
                     <include name="org/apache/hbase/thirdparty/io/netty/**"/>
@@ -1141,6 +1147,7 @@
                     <include name="META-INF/maven/org.apache.hbase.thirdparty/hbase-shaded-netty/**"/>
                     <include name="META-INF/native/*netty*"/>
                     <include name="META-INF/native-image/io.netty/**"/>
+                    <include name="META-INF/services/reactor.blockhound.integration.BlockHoundIntegration"/>
                   </zipfileset>
                   <zipfileset src="${org.apache.hbase.thirdparty:hbase-shaded-miscellaneous:jar}">
                     <include name="org/apache/hbase/thirdparty/com/google/common/**"/>

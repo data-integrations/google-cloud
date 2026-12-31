@@ -65,6 +65,7 @@ public class BigtableShadedJarPackagingTest {
   private static final String CLASS_FILE_SUFFIX = ".class";
   private static final int CLASS_FILE_MAGIC = 0xCAFEBABE;
   private static final Pattern DESCRIPTOR_CLASS_PATTERN = Pattern.compile("L([a-zA-Z0-9_$/]+)[;<]");
+  private static final String HBASE_SHADED_PACKAGE = "org/apache/hadoop/hbase/shaded/";
   private static final String HBASE_HTTP_PACKAGE = "org/apache/hadoop/hbase/http/";
   private static final List<String> AUDITED_HBASE_PACKAGES = ImmutableList.of(
     "org/apache/hadoop/hbase/client/",
@@ -135,7 +136,10 @@ public class BigtableShadedJarPackagingTest {
         }
         auditedClassCount++;
         for (String ref : extractConstantPoolClassReferences(readEntry(zipFile, name))) {
-          if (removedClasses.contains(ref)) {
+          // ZooKeeper loads its Netty classes only for the optional Netty transport and TLS.
+          boolean optionalZooKeeperNetty = name.startsWith(HBASE_SHADED_PACKAGE + "org/apache/zookeeper/")
+            && ref.startsWith(HBASE_SHADED_PACKAGE + "io/netty/");
+          if (removedClasses.contains(ref) && !optionalZooKeeperNetty) {
             danglingRefs.add(name + " -> " + ref);
           }
         }
@@ -148,18 +152,24 @@ public class BigtableShadedJarPackagingTest {
   @Test
   public void testStrippedHBaseJarHasReplacedNettyAndGuavaAndNoJackson() throws Exception {
     try (ZipFile zipFile = new ZipFile(findStrippedHBaseJar())) {
-      assertClassesComeFrom(zipFile, "hbase-shaded-netty", "META-INF/maven/io.netty/netty-common/pom.properties",
-                            "org/apache/hbase/thirdparty/io/netty/");
-      assertClassesComeFrom(zipFile, "hbase-shaded-miscellaneous",
+      assertEntriesComeFrom(zipFile, "hbase-shaded-netty", "META-INF/maven/io.netty/netty-common/pom.properties",
+                            ImmutableList.of("org/apache/hbase/thirdparty/io/netty/", "META-INF/maven/io.netty/",
+                                             "META-INF/io.netty.versions.properties", "META-INF/native/",
+                                             "META-INF/native-image/io.netty/"));
+      assertEntriesComeFrom(zipFile, "hbase-shaded-miscellaneous",
                             "META-INF/maven/com.google.guava/guava/pom.properties",
-                            "org/apache/hbase/thirdparty/com/google/common/");
+                            ImmutableList.of("org/apache/hbase/thirdparty/com/google/common/",
+                                             "org/apache/hbase/thirdparty/com/google/thirdparty/",
+                                             "META-INF/maven/com.google.guava/"));
 
       for (ZipEntry entry : Collections.list(zipFile.entries())) {
-        String name = entry.getName();
-        Assert.assertFalse("Jackson core and databind should be stripped from JAR: " + name,
-                           !entry.isDirectory() && (name.contains("fasterxml/jackson/core/")
-                             || name.contains("fasterxml/jackson/databind/") || name.contains("/jackson-core/")
-                             || name.contains("/jackson-databind/")));
+        // Service files use dots, as in com.fasterxml.jackson.core.JsonFactory.
+        String name = entry.getName().replace('.', '/');
+        boolean isJackson = name.contains("com/fasterxml/jackson/")
+          && !name.contains("/jackson/annotation/") && !name.contains("/jackson-annotations/");
+        boolean isSecondNetty = name.startsWith(HBASE_SHADED_PACKAGE + "io/netty/");
+        Assert.assertFalse("Unexpected entry in JAR: " + entry.getName(),
+                           !entry.isDirectory() && (isJackson || isSecondNetty));
       }
     }
   }
@@ -193,6 +203,9 @@ public class BigtableShadedJarPackagingTest {
         "org.apache.hadoop.hbase.mapreduce.TableInputFormat",
         "org.apache.hadoop.hbase.mapreduce.TableOutputFormat",
         "org.apache.hadoop.hbase.mapreduce.TableMapReduceUtil",
+        "org.apache.hadoop.hbase.shaded.org.apache.zookeeper.ZooKeeper",
+        "org.apache.hbase.thirdparty.io.netty.util.HashedWheelTimer",
+        "org.apache.hbase.thirdparty.com.google.common.net.InternetDomainName",
         "org.apache.hadoop.hbase.HBaseConfiguration",
         "org.apache.hadoop.hbase.client.Put",
         "org.apache.hadoop.hbase.client.Result",
@@ -261,24 +274,23 @@ public class BigtableShadedJarPackagingTest {
   }
 
   /**
-   * Asserts that the stripped JAR has exactly the classes under {@code classPrefix}, and the same
-   * library version, as the given hbase-thirdparty artifact on the test classpath.
+   * Asserts that the stripped JAR has exactly the files under {@code prefixes} that the given
+   * hbase-thirdparty artifact on the test classpath has.
    */
-  private static void assertClassesComeFrom(ZipFile strippedZip, String artifactId, String versionEntry,
-                                            String classPrefix) throws IOException {
-    try (ZipFile sourceZip = new ZipFile(findClasspathJar(artifactId, versionEntry))) {
-      Assert.assertArrayEquals("Library version should match " + artifactId,
-                               readEntry(sourceZip, versionEntry), readEntry(strippedZip, versionEntry));
-      Map<String, Long> expected = getClassChecksums(sourceZip, classPrefix);
-      Assert.assertFalse("Expected classes under " + classPrefix, expected.isEmpty());
-      Assert.assertEquals("Classes should match " + artifactId, expected,
-                          getClassChecksums(strippedZip, classPrefix));
+  private static void assertEntriesComeFrom(ZipFile strippedZip, String artifactId, String markerEntry,
+                                            List<String> prefixes) throws Exception {
+    try (ZipFile sourceZip = new ZipFile(findClasspathJar(artifactId, markerEntry))) {
+      for (String prefix : prefixes) {
+        Map<String, Long> expected = getChecksums(sourceZip, prefix);
+        Assert.assertFalse("Expected files under " + prefix, expected.isEmpty());
+        Assert.assertEquals("Files should match " + artifactId, expected, getChecksums(strippedZip, prefix));
+      }
     }
   }
 
-  private static File findClasspathJar(String artifactId, String entry) throws IOException {
+  private static File findClasspathJar(String artifactId, String entry) throws Exception {
     for (URL url : Collections.list(BigtableShadedJarPackagingTest.class.getClassLoader().getResources(entry))) {
-      File jar = new File(((JarURLConnection) url.openConnection()).getJarFileURL().getPath());
+      File jar = new File(((JarURLConnection) url.openConnection()).getJarFileURL().toURI());
       if (jar.getName().startsWith(artifactId + "-")) {
         return jar;
       }
@@ -286,11 +298,11 @@ public class BigtableShadedJarPackagingTest {
     throw new AssertionError("Missing " + artifactId + " on the test classpath");
   }
 
-  private static Map<String, Long> getClassChecksums(ZipFile zipFile, String classPrefix) {
+  private static Map<String, Long> getChecksums(ZipFile zipFile, String prefix) {
     Map<String, Long> checksums = new HashMap<>();
     for (ZipEntry entry : Collections.list(zipFile.entries())) {
-      if (entry.getName().startsWith(classPrefix) && entry.getName().endsWith(CLASS_FILE_SUFFIX)) {
-        checksums.put(entry.getName(), entry.getCrc());
+      if (entry.getName().startsWith(prefix) && !entry.isDirectory()) {
+        Assert.assertNull("Duplicate entry: " + entry.getName(), checksums.put(entry.getName(), entry.getCrc()));
       }
     }
     return checksums;
