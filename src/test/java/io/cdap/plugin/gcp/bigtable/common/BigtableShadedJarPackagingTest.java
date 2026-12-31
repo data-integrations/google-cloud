@@ -69,6 +69,7 @@ public class BigtableShadedJarPackagingTest {
   private static final String HBASE_HTTP_PACKAGE = "org/apache/hadoop/hbase/http/";
   private static final List<String> AUDITED_HBASE_PACKAGES = ImmutableList.of(
     "org/apache/hadoop/hbase/client/",
+    "org/apache/hadoop/hbase/ipc/",
     "org/apache/hadoop/hbase/mapreduce/",
     "org/apache/hadoop/hbase/io/",
     "org/apache/hadoop/hbase/util/",
@@ -155,12 +156,16 @@ public class BigtableShadedJarPackagingTest {
       assertEntriesComeFrom(zipFile, "hbase-shaded-netty", "META-INF/maven/io.netty/netty-common/pom.properties",
                             ImmutableList.of("org/apache/hbase/thirdparty/io/netty/", "META-INF/maven/io.netty/",
                                              "META-INF/io.netty.versions.properties", "META-INF/native/",
-                                             "META-INF/native-image/io.netty/"));
+                                             "META-INF/native-image/io.netty/", "META-INF/maven/org.jctools/",
+                                             "META-INF/maven/org.apache.hbase.thirdparty/hbase-shaded-netty/",
+                                             "META-INF/services/reactor.blockhound.integration."));
       assertEntriesComeFrom(zipFile, "hbase-shaded-miscellaneous",
                             "META-INF/maven/com.google.guava/guava/pom.properties",
                             ImmutableList.of("org/apache/hbase/thirdparty/com/google/common/",
                                              "org/apache/hbase/thirdparty/com/google/thirdparty/",
                                              "META-INF/maven/com.google.guava/"));
+      Assert.assertNull("Old Guava module descriptor should be stripped",
+                        zipFile.getEntry("META-INF/versions/9/module-info.class"));
 
       for (ZipEntry entry : Collections.list(zipFile.entries())) {
         // Service files use dots, as in com.fasterxml.jackson.core.JsonFactory.
